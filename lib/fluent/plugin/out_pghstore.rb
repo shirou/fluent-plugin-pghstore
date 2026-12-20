@@ -61,9 +61,9 @@ class Fluent::Plugin::PgHStoreOutput < Fluent::Plugin::Output
 
     tag = chunk.metadata.tag
     chunk.msgpack_each {|(time_str, record)|
-      sql = generate_sql(conn, tag, time_str, record)
+      sql, params = generate_sql(tag, time_str, record)
       begin
-        conn.exec(sql)
+        conn.exec_params(sql, params)
       rescue PG::Error => e
         log.error "PG::Error: " + e.message  # dropped if error
       end
@@ -86,21 +86,39 @@ SQL
 
   private
 
-  def generate_sql(conn, tag, time, record)
-    kv_list = []
-    record.each {|(key,value)|
-      kv_list.push("\"#{conn.escape_string(key.to_s)}\" => \"#{conn.escape_string(value.to_s)}\"")
-    }
-
+  # Returns the INSERT statement and its bind parameters. Every value that
+  # comes from an event (the tag, the time and the record) is passed as a
+  # bind parameter and never interpolated into the SQL text.
+  def generate_sql(tag, time, record)
     tag_list = tag.split(".")
-    tag_list.map! {|t| "'" + t + "'"}
+    params = tag_list.dup
+    tag_placeholders = (1..tag_list.size).map {|i| "$#{i}" }
+
+    time_index = params.size + 1
+    params.push(Time.at(time).to_s)
+
+    record_index = params.size + 1
+    params.push(hstore_literal(record))
 
     sql =<<"SQL"
 INSERT INTO #{@table} (tag, time, record) VALUES
-(ARRAY[#{tag_list.join(",")}], '#{Time.at(time)}'::TIMESTAMP WITH TIME ZONE, E'#{kv_list.join(",")}');
+(ARRAY[#{tag_placeholders.join(",")}]::TEXT[], $#{time_index}::TIMESTAMP WITH TIME ZONE, $#{record_index}::HSTORE)
 SQL
 
-    return sql
+    return sql, params
+  end
+
+  # Builds the hstore text representation of record. Inside a double-quoted
+  # hstore key or value, a backslash escapes the next character, so both
+  # backslashes and double quotes must be escaped.
+  def hstore_literal(record)
+    record.map {|(key, value)|
+      "#{hstore_quote(key)}=>#{hstore_quote(value)}"
+    }.join(",")
+  end
+
+  def hstore_quote(value)
+    '"' + value.to_s.gsub(/["\\]/) {|c| "\\" + c } + '"'
   end
 
   def get_connection()
@@ -125,12 +143,10 @@ SQL
   end
 
   def table_exists?(table)
-    sql =<<"SQL"
-SELECT COUNT(*) FROM pg_tables WHERE tablename = '#{table}';
-SQL
+    sql = "SELECT COUNT(*) FROM pg_tables WHERE tablename = $1"
     conn = get_connection()
     raise "Could not connect the database at startup. abort." if conn == nil
-    res = conn.exec(sql)
+    res = conn.exec_params(sql, [table])
     conn.close
     if res[0]["count"] == "1"
       return true

@@ -11,6 +11,7 @@ class PGHStoreOutputTest < Test::Unit::TestCase
   PORT = 5432
   DATABASE = "postgres"
   TABLE = "testtable"
+  MARKER_TABLE = "pghstore_injection_marker"
   USER = ENV["PSQL_USER"] || "testuser"
   PASSWORD = ENV["PSQL_PASSWORD"] || "testpassword"
   CONFIG = %[
@@ -68,6 +69,89 @@ class PGHStoreOutputTest < Test::Unit::TestCase
     end
   end
 
+  # The placeholders for time and record are numbered after the tag
+  # elements, so use a tag whose element count differs from the other tests.
+  def test_write_three_element_tag
+    d = create_driver
+    with_connection(d) do |conn|
+      time = event_time("2011-01-02 13:14:15 UTC")
+      d.run(default_tag: "app.api.access") do
+        d.feed(time, {"a"=>1})
+      end
+
+      wait_data(conn)
+
+      res = conn.exec("select * from #{TABLE}")[0]
+      assert_equal "{app,api,access}", res["tag"]
+      assert_equal Time.at(time), Time.parse(res["time"])
+      assert_equal "\"a\"=>\"1\"", res["record"]
+    end
+  end
+
+  def marker_table_exists?(conn)
+    res = conn.exec_params("SELECT COUNT(*) FROM pg_tables WHERE tablename = $1", [MARKER_TABLE])
+    res.getvalue(0, 0) == "1"
+  end
+
+  def test_write_record_value_is_not_injectable
+    d = create_driver
+    with_connection(d) do |conn|
+      conn.exec("DROP TABLE IF EXISTS #{MARKER_TABLE}")
+      payload = "x\", a=>\\'); CREATE TABLE #{MARKER_TABLE} (i int); --"
+      time = event_time("2011-01-02 13:14:15 UTC")
+      d.run(default_tag: "test.input") do
+        d.feed(time, {"message" => payload})
+      end
+
+      wait_data(conn)
+
+      assert_false marker_table_exists?(conn)
+      res = conn.exec("SELECT record -> 'message' AS message, akeys(record) AS keys FROM #{TABLE}")[0]
+      assert_equal payload, res["message"]
+      assert_equal "{message}", res["keys"]
+    end
+  end
+
+  def test_write_tag_is_not_injectable
+    d = create_driver
+    with_connection(d) do |conn|
+      conn.exec("DROP TABLE IF EXISTS #{MARKER_TABLE}")
+      tag = "app.x'], now(), ''); CREATE TABLE #{MARKER_TABLE} (i int); --"
+      time = event_time("2011-01-02 13:14:15 UTC")
+      d.run(default_tag: tag) do
+        d.feed(time, {"a" => 1})
+      end
+
+      wait_data(conn)
+
+      assert_false marker_table_exists?(conn)
+      res = conn.exec("SELECT tag FROM #{TABLE}")[0]
+      assert_equal tag.split("."), PG::TextDecoder::Array.new.decode(res["tag"])
+    end
+  end
+
+  def test_write_round_trips_special_characters
+    d = create_driver
+    with_connection(d) do |conn|
+      record = {
+        "back\\slash" => "a\\b\\",
+        "double\"quote" => "say \"hi\"",
+        "single'quote" => "it's",
+        "arrow=>key" => "x=>y, z",
+      }
+      time = event_time("2011-01-02 13:14:15 UTC")
+      d.run(default_tag: "test.input") do
+        d.feed(time, record)
+      end
+
+      wait_data(conn)
+
+      res = conn.exec("SELECT hstore_to_array(record) AS kv FROM #{TABLE}")[0]
+      kv = PG::TextDecoder::Array.new.decode(res["kv"])
+      assert_equal record, Hash[*kv]
+    end
+  end
+
   def ensure_connection
     conn = nil
     assert_nothing_raised do
@@ -84,6 +168,7 @@ class PGHStoreOutputTest < Test::Unit::TestCase
       block.call(conn)
     ensure
       drop_test_table(conn)
+      conn.exec("DROP TABLE IF EXISTS #{MARKER_TABLE}")
       unregister_hstore(conn)
       conn.close
     end
