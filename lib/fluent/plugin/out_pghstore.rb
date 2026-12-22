@@ -61,11 +61,14 @@ class Fluent::Plugin::PgHStoreOutput < Fluent::Plugin::Output
 
     tag = chunk.metadata.tag
     chunk.msgpack_each {|(time_str, record)|
-      sql, params = generate_sql(tag, time_str, record)
       begin
+        sql, params = generate_sql(tag, time_str, record)
         conn.exec_params(sql, params)
       rescue PG::Error => e
         log.error "PG::Error: " + e.message  # dropped if error
+      rescue ArgumentError, EncodingError => e
+        # e.g. a NUL byte or an invalid byte sequence in the record
+        log.error "record dropped: #{e.class}: #{e.message}"
       end
     }
 

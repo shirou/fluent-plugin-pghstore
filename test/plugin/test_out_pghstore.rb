@@ -152,6 +152,24 @@ class PGHStoreOutputTest < Test::Unit::TestCase
     end
   end
 
+  def test_write_drops_only_invalid_records
+    d = create_driver
+    with_connection(d) do |conn|
+      time = event_time("2011-01-02 13:14:15 UTC")
+      d.run(default_tag: "test.input") do
+        d.feed(time, {"a" => "nul\0byte"})
+        d.feed(time, {"a" => "invalid\xff"})
+        d.feed(time, {"a" => "valid"})
+      end
+
+      wait_data(conn)
+
+      res = conn.exec("SELECT record -> 'a' AS a FROM #{TABLE}")
+      assert_equal ["valid"], res.column_values(0)
+      assert_equal 2, d.logs.count {|line| line.include?("record dropped: ArgumentError") }
+    end
+  end
+
   def ensure_connection
     conn = nil
     assert_nothing_raised do
