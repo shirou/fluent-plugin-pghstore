@@ -82,6 +82,12 @@ License::   Apache License
 
 == ChangeLog
 
+- 0.2.10 / 2026-12-23
+
+Security fix: record keys, record values and the tag could be used to inject SQL
+(GHSA-h6mf-4j67-723h). They are now passed to PostgreSQL as bind parameters.
+Thank you Matt Jones and Alex Brown of elttam for the report.
+
 - 0.2.2 / 2013-04-20
 
 0.2.1 change caused error in 9.2. 0.2.1 change was not necessary. Thank you kaz29!
